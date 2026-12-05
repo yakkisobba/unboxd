@@ -27,12 +27,21 @@ export interface WindowStats {
 export interface HeatmapDay {
   date: string; // YYYY-MM-DD
   count: number;
+  future?: boolean; // day hasn't happened yet (current month)
 }
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
+
+/** YYYY-MM-DD in the user's local time zone (diary dates are local, toISOString is UTC). */
+export function toLocalDateStr(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
 
 function getWindowCutoff(window: TimeWindow): string {
   const d = new Date();
@@ -42,26 +51,29 @@ function getWindowCutoff(window: TimeWindow): string {
     case '6m': d.setMonth(d.getMonth() - 6); break;
     case '12m': d.setFullYear(d.getFullYear() - 1); break;
   }
-  return d.toISOString().split('T')[0];
+  return toLocalDateStr(d);
+}
+
+/** First and last day (inclusive, YYYY-MM-DD, local time) covered by a range. */
+export function getRangeBounds(range: TimeRange): { start: string; end: string } {
+  if (range.type === 'rolling') {
+    const start = new Date();
+    start.setDate(start.getDate() - range.days);
+    return { start: toLocalDateStr(start), end: toLocalDateStr(new Date()) };
+  }
+  return {
+    start: toLocalDateStr(new Date(range.year, range.month, 1)),
+    end:   toLocalDateStr(new Date(range.year, range.month + 1, 0)), // day 0 of next month = last day
+  };
 }
 
 export function getCutoff(range: TimeRange): string {
-  const d = new Date();
-
-  if (range.type === 'rolling') {
-    d.setDate(d.getDate() - range.days);
-  } else {
-    d.setFullYear(range.year);
-    d.setMonth(range.month);
-    d.setDate(1);
-  }
-
-  return d.toISOString().split('T')[0];
+  return getRangeBounds(range).start;
 }
 
 export function filterEntries(entries: DiaryEntry[], range: TimeRange) {
-  const cutoff = getCutoff(range);
-  return entries.filter(e => e.date >= cutoff);
+  const { start, end } = getRangeBounds(range);
+  return entries.filter(e => e.date >= start && e.date <= end);
 }
 
 function sortByRatingThenDate(entries: DiaryEntry[]): DiaryEntry[] {
@@ -122,25 +134,27 @@ export function getWindowStats(entries: DiaryEntry[], range: TimeRange): WindowS
   };
 }
 
-export function getHeatmapData(entries: DiaryEntry[], days = 30): HeatmapDay[] {
+/** One entry per day of the range, oldest first. */
+export function getHeatmapData(
+  entries: DiaryEntry[],
+  range: TimeRange = { type: 'rolling', days: 29 },
+): HeatmapDay[] {
   const countMap = new Map<string, number>();
-
   for (const e of entries) {
     countMap.set(e.date, (countMap.get(e.date) ?? 0) + 1);
   }
 
-  const today = new Date();
+  const { start, end } = getRangeBounds(range);
+  const today = toLocalDateStr(new Date());
   const result: HeatmapDay[] = [];
 
-  for (let i = days - 1; i >= 0; i--) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - i);
-
-    const dateStr = d.toISOString().split('T')[0];
-
+  const [y, m, d] = start.split('-').map(Number);
+  for (const cur = new Date(y, m - 1, d); toLocalDateStr(cur) <= end; cur.setDate(cur.getDate() + 1)) {
+    const dateStr = toLocalDateStr(cur);
     result.push({
       date: dateStr,
       count: countMap.get(dateStr) ?? 0,
+      future: dateStr > today,
     });
   }
 

@@ -6,8 +6,9 @@ interface Props {
 }
 
 const SIZES = {
-  sm: 'clamp(0.65rem, 2.2vw, 0.2rem)',
-  md: 'clamp(0.8rem, 2.5vw, 0.5rem)',
+  // clamp(min, preferred, max): min must be smaller than max or it never shrinks
+  sm: 'clamp(0.5rem, 1.6vw, 0.75rem)',
+  md: 'clamp(0.6rem, 2vw, 0.9rem)',
   lg: 'clamp(1rem, 3vw, 1.3rem)',
 };
 

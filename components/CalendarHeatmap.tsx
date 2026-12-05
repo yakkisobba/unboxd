@@ -15,86 +15,77 @@ interface Props {
   totalFilms: number;
 }
 
-export default function CalendarHeatmap({ data, totalFilms }: Props) {
-  const countMap = new Map(data.map(d => [d.date, d.count]));
+const WEEKDAYS = ['S', 'M', 'T', 'W', 'T', 'F', 'S']; // Sunday first, like a wall calendar
+const S = 'clamp(8px, 2.6vw, 19px)';                 // cell size — grows with the screen
+const G = 'clamp(2px, 0.5vw, 4px)';                  // gap
+const LEGEND_S = 10;
 
-  const today = new Date();
-  const days: { date: Date; count: number }[] = [];
-  for (let i = 29; i >= 0; i--) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - i);
-    days.push({ date: d, count: countMap.get(d.toISOString().split('T')[0]) ?? 0 });
-  }
+/**
+ * Calendar layout: 7 columns (Sun → Sat), days run left → right,
+ * one week per row. The first day sits under its weekday.
+ */
+export default function CalendarHeatmap({ data }: Props) {
+  // data is one entry per day of the period, oldest first, keyed by local date
+  const days = data.map(d => ({
+    date: new Date(`${d.date}T00:00:00`),
+    count: d.count,
+    future: !!d.future,
+  }));
 
-  const columns: { date: Date; count: number }[][] = [];
-const COLUMN_SIZE = 5;
-
-for (let i = 0; i < days.length; i += COLUMN_SIZE) {
-  columns.push(days.slice(i, i + COLUMN_SIZE));
-}
-
-  const S = 10; // cell size px
-  const G = 3;  // gap px
+  const leadingBlanks = days.length ? days[0].date.getDay() : 0;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%',  alignItems: 'center' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%', alignItems: 'center' }}>
 
       {/* legend */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <span style={{ fontSize: 10, color: 'var(--text-dim)', fontFamily: 'var(--font-display)' }}>
-        
-        </span>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 3, fontSize: 10, color: 'var(--text-dim)', fontFamily: 'var(--font-display)' }}>
-          <span>less</span>
-          {[0,1,2,3,4].map(i => (
-            <div key={i} style={{ width: S, height: S, borderRadius: 2, background: getColor(i) }} />
-          ))}
-          <span>more</span>
-        </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 3, fontSize: 10, color: 'var(--text-dim)', fontFamily: 'var(--font-display)' }}>
+        <span>less</span>
+        {[0, 1, 2, 3, 4].map(i => (
+          <div key={i} style={{ width: LEGEND_S, height: LEGEND_S, borderRadius: 2, background: getColor(i) }} />
+        ))}
+        <span>more</span>
       </div>
 
-      {/* graph */}
-<div style={{ display: 'flex', gap: G }}>
-  {columns.map((col, ci) => (
-    <div
-      key={ci}
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
+      {/* calendar */}
+      <div style={{
+        display: 'grid',
+        gridTemplateColumns: `repeat(7, ${S})`,
         gap: G,
-      }}
-    >
-      {col.map((day, di) => (
-        <div
-          key={di}
-          title={`${day.date.toLocaleDateString('en-US', {
-            month: 'short',
-            day: 'numeric',
-          })}: ${day.count} film${day.count !== 1 ? 's' : ''}`}
-          style={{
-            width: S,
-            height: S,
-            borderRadius: 2,
-            background: getColor(day.count),
-            cursor: day.count > 0 ? 'pointer' : 'default',
-            transition: 'opacity 0.15s',
-            flexShrink: 0,
-          }}
-          onMouseEnter={e => {
-            if (day.count > 0) (e.currentTarget.style.opacity = '0.6');
-          }}
-          onMouseLeave={e => {
-            e.currentTarget.style.opacity = '1';
-          }}
-        />
-      ))}
-    </div>
-  ))}
-</div>
+      }}>
+        {WEEKDAYS.map((w, i) => (
+          <div key={`h${i}`} style={{
+            textAlign: 'center',
+            fontSize: 'clamp(0.45rem, 1.4vw, 0.6rem)',
+            fontFamily: 'var(--font-display)',
+            color: 'var(--text-dim)',
+            lineHeight: 1.4,
+          }}>
+            {w}
+          </div>
+        ))}
 
-        
+        {Array.from({ length: leadingBlanks }, (_, i) => <div key={`b${i}`} />)}
+
+        {days.map((day, i) => (
+          <div
+            key={i}
+            title={`${day.date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}: ${
+              day.future ? 'not yet' : `${day.count} film${day.count !== 1 ? 's' : ''}`
+            }`}
+            style={{
+              width: S,
+              height: S,
+              borderRadius: 3,
+              background: day.future ? 'transparent' : getColor(day.count),
+              border: day.future ? '1px dashed var(--border)' : 'none',
+              cursor: day.count > 0 ? 'pointer' : 'default',
+              transition: 'opacity 0.15s',
+            }}
+            onMouseEnter={e => { if (day.count > 0) e.currentTarget.style.opacity = '0.6'; }}
+            onMouseLeave={e => { e.currentTarget.style.opacity = '1'; }}
+          />
+        ))}
       </div>
-
-  
+    </div>
   );
 }

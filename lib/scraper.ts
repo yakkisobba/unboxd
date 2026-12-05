@@ -7,8 +7,9 @@ export interface DiaryEntry {
   rating: number | null;
   date: string; // YYYY-MM-DD
   rewatch: boolean;
-  slug: string;
+  slug: string;              // '' for entries from an uploaded export (see uri)
   posterUrl: string | null;
+  uri?: string;              // boxd.it link — only on entries from an uploaded export
 }
 
 // ---------------------------------------------------------------------------
@@ -115,9 +116,10 @@ async function fetchRSS(username: string): Promise<string> {
 // Parsing
 // ---------------------------------------------------------------------------
 
-function parseRSS(xml: string): DiaryEntry[] {
+function parseRSS(xml: string): { entries: DiaryEntry[]; itemCount: number } {
   const $ = cheerio.load(xml, { xmlMode: true });
   const entries: DiaryEntry[] = [];
+  const itemCount = $('item').length; // diary entries + lists
 
   $('item').each((_, el) => {
     const $el = $(el);
@@ -137,7 +139,7 @@ function parseRSS(xml: string): DiaryEntry[] {
     });
   });
 
-  return entries;
+  return { entries, itemCount };
 }
 
 // ---------------------------------------------------------------------------
@@ -148,17 +150,49 @@ function parseRSS(xml: string): DiaryEntry[] {
  * Fetch a user's Letterboxd diary via their public RSS feed.
  *
  * NOTE: Letterboxd RSS returns the ~50 most recent diary entries only.
- * There is no RSS pagination. For heavy users this means some months
- * may be missing, but it covers the vast majority of use cases and
- * avoids all scraping/proxy issues entirely.
+ * For older months, users can upload their Letterboxd export (read in the
+ * browser, see lib/letterboxdExport.ts).
  */
-export async function scrapeDiaryLast12Months(username: string): Promise<DiaryEntry[]> {
+/** The feed never holds more than this many items. */
+const RSS_ITEM_LIMIT = 50;
+
+export interface RssDiary {
+  entries: DiaryEntry[];
+  /**
+   * "YYYY-MM" when the feed was full and its oldest month was dropped
+   * because the feed probably cut it off partway. null otherwise.
+   */
+  cutOffMonth: string | null;
+}
+
+export async function scrapeDiaryRSS(username: string): Promise<RssDiary> {
   const xml = await fetchRSS(username);
-  const all = parseRSS(xml);
+  const { entries: all, itemCount } = parseRSS(xml);
 
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - 30);
-  const cutoffStr = cutoff.toISOString().split('T')[0];
+  // keep the current month + the 11 before it (the month shelf shows up to 12 boxes)
+  const now = new Date();
+  const cutoff = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+  const cutoffStr = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, '0')}-01`;
 
-  return all.filter(e => !e.date || e.date >= cutoffStr);
+  // entries without a watched date can't be placed in a month
+  let entries = all.filter(e => e.date && e.date >= cutoffStr);
+  let cutOffMonth: string | null = null;
+
+  // A full feed stops somewhere inside its oldest month, so that month's numbers
+  // would be wrong. Drop it — unless it's the only month we have.
+  if (itemCount >= RSS_ITEM_LIMIT) {
+    const months = Array.from(new Set(all.filter(e => e.date).map(e => e.date.slice(0, 7)))).sort();
+    if (months.length > 1) {
+      const oldest = months[0];
+      entries = entries.filter(e => !e.date.startsWith(oldest));
+      if (`${oldest}-01` >= cutoffStr) cutOffMonth = oldest; // only flag it if it's on the shelf
+    }
+  }
+
+  return { entries, cutOffMonth };
+}
+
+/** Kept for existing imports. */
+export async function scrapeDiaryLast12Months(username: string): Promise<DiaryEntry[]> {
+  return (await scrapeDiaryRSS(username)).entries;
 }

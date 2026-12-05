@@ -14,7 +14,7 @@ export default function FilmCard({ entry, rank, size = 'sm' }: Props) {
 
   return (
     <a
-      href={`https://letterboxd.com/film/${entry.slug}/`}
+      href={entry.slug ? `https://letterboxd.com/film/${entry.slug}/` : entry.uri ?? 'https://letterboxd.com/'}
       target="_blank"
       rel="noopener noreferrer"
       style={{
@@ -47,8 +47,8 @@ export default function FilmCard({ entry, rank, size = 'sm' }: Props) {
 
       {/* Poster */}
       <div style={{
-        width:     isLg ? 'clamp(28px, 4vw, 44px)' : 'clamp(16px, 2.5vw, 24px)',
-        height:    isLg ? 'clamp(42px, 6vw, 66px)' : 'clamp(28px, 3.5vw, 36px)',
+        width:     isLg ? 'clamp(28px, 4vw, 44px)' : 'clamp(30px, 9vw, 64px)',
+        height:    isLg ? 'clamp(42px, 6vw, 66px)' : 'clamp(45px, 13.5vw, 96px)',
         borderRadius: 'var(--radius-sm)',
         background: 'var(--bg-card)',
         border: '1px solid var(--border)',
@@ -73,11 +73,11 @@ export default function FilmCard({ entry, rank, size = 'sm' }: Props) {
       <div style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
         <div style={{
           fontFamily: 'var(--font-display)',
-          fontSize: 'clamp(0.5rem, 1.4vw, 0.65rem)',
+          fontSize: 'clamp(0.55rem, 1.6vw, 0.75rem)',
           color: 'var(--text)',
            overflow: 'hidden',
           display: '-webkit-box',
-          WebkitLineClamp: 2,
+          WebkitLineClamp: 3,  // long titles wrap instead of shrinking the poster
           WebkitBoxOrient: 'vertical',
           whiteSpace: 'normal',
           marginBottom: '0.15rem',

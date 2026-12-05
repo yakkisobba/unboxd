@@ -1,21 +1,34 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import type { DiaryEntry } from '@/lib/scraper';
 import {
   getMonthStats,
   getWindowStats,
   getHeatmapData,
-  getAvailableMonths,
-  type TimeWindow,
+  filterEntries,
 } from '@/lib/stats';
+import { downloadUnboxdImage } from '@/lib/exportImage';
+import { getMonthOptions, pickDefaultMonth, MIN_DAYS_TO_UNBOX, type MonthOption } from '@/lib/months';
+import MonthShelf from '@/components/MonthShelf';
+import ExportUpload from '@/components/ExportUpload';
+import UnboxingLoader from '@/components/UnboxingLoader';
+import { readLetterboxdExport, mergeEntries } from '@/lib/letterboxdExport';
 import CalendarHeatmap from '@/components/CalendarHeatmap';
 import FilmCard from '@/components/FilmCard';
 import StarRating from '@/components/StarRating';
 import TopGenre from '@/components/TopGenre';
 
 
-type AppState = 'idle' | 'loading' | 'done' | 'error';
+// opening = data is in, the unboxing animation is finishing
+type AppState = 'idle' | 'loading' | 'opening' | 'done' | 'error';
+
+/** Key used to look a film up: its slug, or "boxd:CODE" for export entries (no slug yet). */
+function filmKey(e: DiaryEntry): string {
+  if (e.slug) return e.slug;
+  const code = e.uri?.match(/boxd\.it\/([A-Za-z0-9]+)/)?.[1];
+  return code ? `boxd:${code}` : '';
+}
 
 function Panel({ children, style }: { children: React.ReactNode; style?: React.CSSProperties }) {
   return (
@@ -46,20 +59,39 @@ function PanelLabel({ children }: { children: React.ReactNode }) {
   );
 }
 
+/* number size shared by the stat cards and Top Genre */
+const STAT_FONT_SIZE = 'clamp(1.1rem, 4.4vw, 2.6rem)';
+
 function StatCard({ label, value, sub }: { label: string; value: React.ReactNode; sub?: React.ReactNode }) {
   return (
-    <Panel style={{ display: 'flex', flexDirection: 'column', gap: '0.1rem' }}>
-      <PanelLabel>{label}</PanelLabel>
+    <Panel style={{
+      display: 'flex',
+      flexDirection: 'column',
+      padding: 'clamp(0.55rem, 2.3vw, 1.2rem) clamp(0.45rem, 1.8vw, 1rem)',
+    }}>
       <div style={{
+        fontSize: 'clamp(0.5rem, 1.9vw, 0.72rem)',
         fontFamily: 'var(--font-display)',
-        fontSize: 'clamp(1rem, 4vw, 2.75rem)',
-        fontWeight: 700,
-        lineHeight: 1,
-        color: 'var(--text)',
+        color: 'var(--text-dim)',
+        textTransform: 'uppercase',
+        letterSpacing: '0.08em',
+        marginBottom: 'clamp(0.25rem, 1.4vw, 0.65rem)',
       }}>
-        {value}
+        {label}
       </div>
-      {sub && <div style={{ marginTop: '0.1rem' }}>{sub}</div>}
+      {/* number and stars share one row to keep the card short */}
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.1rem 0.4rem' }}>
+        <div style={{
+          fontFamily: 'var(--font-display)',
+          fontSize: STAT_FONT_SIZE,
+          fontWeight: 700,
+          lineHeight: 1,
+          color: 'var(--text)',
+        }}>
+          {value}
+        </div>
+        {sub && <div style={{ display: 'flex', alignItems: 'center' }}>{sub}</div>}
+      </div>
     </Panel>
   );
 }
@@ -104,57 +136,175 @@ function BoxFrame({ children }: { children: React.ReactNode }) {
   );
 }
 
-/* ── responsive hook ── */
-function useIsMobile() {
-  const [isMobile, setIsMobile] = useState(
-    typeof window !== 'undefined' ? window.innerWidth < 600 : false
-  );
-  if (typeof window !== 'undefined') {
-    // lightweight — only runs once on mount via useState initialiser above
-    // for SSR safety we skip the effect and rely on clamp() for most things
-  }
-  return isMobile;
-}
-
 export default function Home() {
   const [username, setUsername]     = useState('');
   const [inputValue, setInputValue] = useState('');
   const [state, setState]           = useState<AppState>('idle');
   const [error, setError]           = useState('');
   const [entries, setEntries]       = useState<DiaryEntry[]>([]);
-  const [selectedMonthIdx]          = useState(0);
-  const selectedRange = { type: 'rolling', days: 30 } as const;
-  const [topGenre, setTopGenre] = useState<string | null>(null);
+  const [selected, setSelected]     = useState<{ year: number; month: number } | null>(null);
+  const [genreCache, setGenreCache] = useState<Record<string, string[]>>({});
+  const [posterCache, setPosterCache] = useState<Record<string, string | null>>({});
+  const [slugCache, setSlugCache]     = useState<Record<string, string | null>>({});
+  const [fromExport, setFromExport]   = useState(false);
+  const [exportBusy, setExportBusy]   = useState(false);
+  const [exportError, setExportError] = useState('');
+  const [loaderSubject, setLoaderSubject] = useState('');
+  const [cutOffMonth, setCutOffMonth] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const exportRef = useRef<HTMLDivElement>(null);
+  const genreRequested = useRef<Set<string>>(new Set());
+
+  /* ── months ── */
+  const monthOptions = useMemo(() => getMonthOptions(entries, new Date(), cutOffMonth), [entries, cutOffMonth]);
+  const selectedOption: MonthOption | null =
+    monthOptions.find(o => selected && o.year === selected.year && o.month === selected.month) ?? null;
+  const selectedRange = selectedOption
+    ? { type: 'month' as const, year: selectedOption.year, month: selectedOption.month }
+    : { type: 'rolling' as const, days: 30 };
+  const periodLabel = selectedOption
+    ? `${selectedOption.label}${selectedOption.inProgress ? ' (so far)' : ''}`
+    : 'the last 30 days';
 
   const handleSearch = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
     const u = inputValue.trim().replace(/^@/, '');
     if (!u) return;
-    setState('loading'); setError(''); setEntries([]);
+    setState('loading'); setError(''); setEntries([]); setLoaderSubject(`@${u}`);
     try {
       const res  = await fetch(`/api/scrape?username=${encodeURIComponent(u)}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to fetch data');
       setEntries(data.entries);
       setUsername(data.username);
-      setTopGenre(data.topGenre ?? null);  
-      setState('done');
+      setCutOffMonth(data.cutOffMonth ?? null);
+      const def = pickDefaultMonth(getMonthOptions(data.entries, new Date(), data.cutOffMonth ?? null));
+      setSelected(def ? { year: def.year, month: def.month } : null);
+      setState('opening');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Something went wrong');
       setState('error');
     }
   }, [inputValue]);
 
+  /* ── uploaded Letterboxd export (read in the browser) ── */
+  const handleExportFile = useCallback(async (file: File) => {
+    setExportBusy(true); setExportError('');
+    if (state !== 'done') setLoaderSubject('your export');
+    try {
+      const exp = await readLetterboxdExport(file);
+      if (exp.entries.length === 0) throw new Error('No diary entries found in that export.');
+
+      const current = state === 'done' ? username : '';
+      if (current && exp.username && exp.username.toLowerCase() !== current.toLowerCase()) {
+        throw new Error(`That export belongs to @${exp.username}, not @${current}.`);
+      }
+      const user = exp.username ?? (current || inputValue.trim().replace(/^@/, '') || 'you');
+
+      // RSS still helps: it has posters, and films logged after the export was made
+      let rss: DiaryEntry[] = state === 'done' ? entries : [];
+      if (state !== 'done' && exp.username) {
+        try {
+          const res = await fetch(`/api/scrape?username=${encodeURIComponent(exp.username)}`);
+          if (res.ok) rss = (await res.json()).entries ?? [];
+        } catch { /* export alone is enough */ }
+      }
+
+      const merged = mergeEntries(exp.entries, rss);
+      setEntries(merged);
+      setUsername(user);
+      setFromExport(true);
+      setCutOffMonth(null); // the export has every month in full
+      const def = pickDefaultMonth(getMonthOptions(merged));
+      setSelected(def ? { year: def.year, month: def.month } : null);
+      setError('');
+      // from the home page, play the unboxing; on the dashboard, just update
+      setState(state === 'done' ? 'done' : 'opening');
+    } catch (err: unknown) {
+      setExportError(err instanceof Error ? err.message : "Couldn't read that file.");
+    } finally {
+      setExportBusy(false);
+    }
+  }, [state, username, entries, inputValue]);
+
   const windowStats     = getWindowStats(entries, selectedRange);
   const monthStats = getMonthStats(entries, selectedRange);
-  const heatmapData = getHeatmapData(entries);
+  const heatmapData = getHeatmapData(entries, selectedRange);
 
-  const totalRated = entries.filter(e => e.rating !== null).length;
-  const avgRating  = totalRated > 0
-    ? entries.filter(e => e.rating !== null).reduce((s, e) => s + e.rating!, 0) / totalRated
-    : null;
+  // everything in the box describes the picked month
+  const windowEntries = filterEntries(entries, selectedRange);
+  const totalRated    = windowStats.ratedCount;
+  const avgRating     = windowStats.avgRating;
+  const rewatches     = windowEntries.filter(e => e.rewatch).length;
 
-  /* ── LANDING ── */
+  /* ── top genre for the picked month (fetched on demand, cached per film) ── */
+  const monthSlugs = Array.from(new Set(windowEntries.map(filmKey).filter(Boolean))).slice(0, 40);
+  const missingSlugs = monthSlugs.filter(s => !(s in genreCache));
+  const genreLoading = state === 'done' && missingSlugs.length > 0;
+  const missingKey = missingSlugs.join(',');
+
+  useEffect(() => {
+    const toFetch = missingKey.split(',').filter(s => s && !genreRequested.current.has(s));
+    if (toFetch.length === 0) return;
+    toFetch.forEach(s => genreRequested.current.add(s));
+
+    fetch(`/api/genres?slugs=${encodeURIComponent(toFetch.join(','))}`)
+      .then(r => (r.ok ? r.json() : { genres: {}, posters: {} }))
+      .catch(() => ({ genres: {}, posters: {} }))
+      .then(({ genres, posters, slugs }: {
+        genres: Record<string, string[]>;
+        posters?: Record<string, string | null>;
+        slugs?: Record<string, string | null>;
+      }) => {
+        // export entries have no poster or slug yet — use what the film page gave
+        if (posters) setPosterCache(prev => ({ ...prev, ...posters }));
+        if (slugs) setSlugCache(prev => ({ ...prev, ...slugs }));
+        // mark every requested film as done, even ones that failed
+        setGenreCache(prev => {
+          const next = { ...prev };
+          for (const s of toFetch) next[s] = genres?.[s] ?? [];
+          return next;
+        });
+      });
+  }, [missingKey]);
+
+  const topGenre = useMemo(() => {
+    const freq = new Map<string, number>();
+    for (const slug of monthSlugs) {
+      for (const g of genreCache[slug] ?? []) freq.set(g, (freq.get(g) ?? 0) + 1);
+    }
+    return Array.from(freq.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [genreCache, monthSlugs.join(',')]);
+
+  const handleDownload = async () => {
+    if (!exportRef.current || downloading) return;
+    setDownloading(true);
+    try {
+      await downloadUnboxdImage(exportRef.current, {
+        username,
+        periodLabel,
+        fileTag: selectedOption
+          ? `${selectedOption.year}-${String(selectedOption.month + 1).padStart(2, '0')}`
+          : 'last-30-days',
+      });
+    } catch (err) {
+      console.error(err);
+      alert('Could not create the image. Please try again.');
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const finishOpening = useCallback(() => setState('done'), []);
+
+  const resetToLanding = () => {
+    setState('idle'); setEntries([]); setUsername(''); setSelected(null);
+    setFromExport(false); setExportError(''); setCutOffMonth(null);
+  };
+
+  /* ── LANDING (+ unboxing screen while loading) ── */
+  const showLoader = state === 'loading' || state === 'opening' || (exportBusy && state !== 'done');
   if (state !== 'done') return (
     <main style={{
       minHeight: '100vh',
@@ -166,6 +316,14 @@ export default function Home() {
       position: 'relative',
       zIndex: 1,
     }}>
+      {showLoader && (
+        <UnboxingLoader
+          subject={loaderSubject}
+          done={state === 'opening'}
+          onDone={finishOpening}
+        />
+      )}
+
       <div className="fade-up" style={{ marginBottom: 'clamp(2rem, 8vw, 3.5rem)', textAlign: 'center' }}>
         <h1 style={{
           fontFamily: 'var(--font-display)',
@@ -250,6 +408,10 @@ export default function Home() {
         </button>
       </form>
 
+      <div className="fade-up-2" style={{ width: '100%', display: 'flex', justifyContent: 'center' }}>
+        <ExportUpload variant="landing" onFile={handleExportFile} busy={exportBusy} error={exportError} />
+      </div>
+
       {state === 'error' && (
         <p className="fade-up" style={{ marginTop: '1rem', color: 'var(--red)', fontSize: '0.85rem', fontFamily: 'var(--font-display)' }}>
           {error}
@@ -295,7 +457,7 @@ export default function Home() {
         <p style={{ fontSize: '0.75rem', fontFamily: 'var(--font-display)', color: 'var(--text-dim)', marginBottom: '1.5rem' }}>
           Make sure your diary is public and you've logged some films.
         </p>
-        <button onClick={() => { setState('idle'); setEntries([]); setTopGenre(null); }} style={{
+        <button onClick={resetToLanding} style={{
           background: 'transparent',
           border: '1px solid var(--border)',
           borderRadius: 'var(--radius-md)',
@@ -311,6 +473,35 @@ export default function Home() {
     </main>
   );
 
+  /* ── SEALED: only films this month, and it's too early to open it ── */
+  if (!selectedOption) {
+    const current = monthOptions[0];
+    return (
+      <main style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '2rem', zIndex: 1, position: 'relative' }}>
+        <div className="fade-up" style={{ textAlign: 'center', maxWidth: 360 }}>
+          <p style={{ fontFamily: 'var(--font-display)', fontSize: '1.1rem', fontWeight: 700, color: 'var(--text)', marginBottom: '0.5rem' }}>
+            @{username}&apos;s {current.name} box is still sealed.
+          </p>
+          <p style={{ fontSize: '0.8rem', fontFamily: 'var(--font-display)', color: 'var(--text-muted)', marginBottom: '1.5rem', lineHeight: 1.5 }}>
+            Boxes open on day {MIN_DAYS_TO_UNBOX} of the month. Come back in {current.daysLeft} day{current.daysLeft === 1 ? '' : 's'}.
+          </p>
+          <button onClick={resetToLanding} style={{
+            background: 'transparent',
+            border: '1px solid var(--border)',
+            borderRadius: 'var(--radius-md)',
+            color: 'var(--text-muted)',
+            fontSize: '0.8rem',
+            fontFamily: 'var(--font-display)',
+            padding: '0.5rem 1rem',
+            cursor: 'pointer',
+          }}>
+            ← back
+          </button>
+        </div>
+      </main>
+    );
+  }
+
   /* ── DASHBOARD ── */
 
   return (
@@ -325,7 +516,15 @@ export default function Home() {
       zIndex: 1,
     }}>
       {/* centred column — narrower on mobile so BoxFrame has breathing room */}
-       <div style={{ maxWidth: 760, width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+      <div style={{ maxWidth: 760, width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+
+        {/* everything inside exportRef ends up in the downloaded image */}
+        <div ref={exportRef} style={{
+          width: '100%',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+        }}>
 
         {/* header */}
         <div className="fade-up" style={{
@@ -351,10 +550,21 @@ export default function Home() {
             <span style={{ color: 'var(--text-muted)' }}>un</span>
             <span style={{ color: 'var(--accent)' }}>[boxd]</span>
           </div>
+          <div style={{
+            fontFamily: 'var(--font-display)',
+            fontSize: 'clamp(0.55rem, 1.8vw, 0.8rem)',
+            color: 'var(--text-muted)',
+            textTransform: 'uppercase',
+            letterSpacing: '0.18em',
+            marginTop: 'clamp(0.3rem, 1vw, 0.5rem)',
+          }}>
+            {selectedOption.name} {selectedOption.year}
+            {selectedOption.inProgress && <span style={{ color: 'var(--text-dim)' }}> · so far</span>}
+          </div>
         </div>
 
         {/* ── BoxFrame — centred, max-width tightened on mobile ── */}
-        <div className="fade-up-1" style={{
+        <div key={`${selectedOption.year}-${selectedOption.month}`} className="fade-up-1" style={{
           maxWidth: 'min(100%, 700px)',
           width: '100%',
         }}>
@@ -367,31 +577,16 @@ export default function Home() {
               gap: 'clamp(0.2rem, 1.2vw, 0.5rem)',
               marginBottom: 'clamp(0.3rem, 1.5vw, 0.75rem)',
             }}>
-              <StatCard label="Logged"    value={entries.length} />
+              <StatCard label="Logged"    value={windowStats.totalWatched} />
               <StatCard label="Rated"     value={totalRated} />
-              <StatCard label="Rewatches" value={entries.filter(e => e.rewatch).length} />
+              <StatCard label="Rewatches" value={rewatches} />
               <StatCard
                 label="Avg"
                 value={avgRating ? avgRating.toFixed(1) : '—'}
                 sub={avgRating
-                  ? <StarRating rating={Math.round(avgRating * 2) / 2} size="sm" />
+                  ? <StarRating rating={Math.round(avgRating * 2) / 2} size="md" />
                   : undefined}
               />
-            </div>
-
-            {/* lower grid — stacks to 1 col on narrow screens */}
-            <div style={{
-              display: 'grid',
-              gridTemplateColumns: 'minmax(0, 1fr)',  /* mobile: 1 col */
-              gap: 'clamp(0.3rem, 1.5vw, 0.75rem)',
-            }}
-              /* desktop: 2 cols via inline media isn't possible — use a wrapper class instead */
-            >
-              {/* 
-                Because inline styles can't use @media, we split the lower section
-                into two panels that stack on mobile and sit side-by-side on wider screens
-                using a CSS trick: we wrap them in a flex container with flex-wrap.
-              */}
             </div>
 
             {/* lower section — flex-wrap approach for responsive 2-col */}
@@ -407,7 +602,7 @@ export default function Home() {
                 flexDirection: 'column',
                 flex: '1 1 clamp(180px, 55%, 999px)',
               }}>
-                <PanelLabel>Four Favourites</PanelLabel>
+                <PanelLabel>{selectedOption.name}&apos;s Four Favourites</PanelLabel>
                 {monthStats?.top4?.length ? (
                   <div style={{
                     display: 'grid',
@@ -417,7 +612,15 @@ export default function Home() {
                     flex: 1,
                   }}>
                     {monthStats.top4.map((e, i) => (
-                      <FilmCard key={`${e.title}-${i}`} entry={e} rank={i + 1} />
+                      <FilmCard
+                        key={`${e.title}-${i}`}
+                        entry={{
+                          ...e,
+                          slug: e.slug || slugCache[filmKey(e)] || '',
+                          posterUrl: e.posterUrl ?? posterCache[filmKey(e)] ?? null,
+                        }}
+                        rank={i + 1}
+                      />
                     ))}
                   </div>
                 ) : (
@@ -431,7 +634,7 @@ export default function Home() {
                     fontFamily: 'var(--font-display)',
                     padding: '1.5rem 0',
                   }}>
-                    no films found
+                    no films this month
                   </div>
                 )}
               </Panel>
@@ -445,7 +648,7 @@ export default function Home() {
               }}>
                 <Panel style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
                   <PanelLabel>Watch Activity</PanelLabel>
-                  <CalendarHeatmap data={heatmapData} totalFilms={entries.length} />
+                  <CalendarHeatmap data={heatmapData} totalFilms={windowStats.totalWatched} />
                 </Panel>
 
                 <Panel style={{
@@ -457,19 +660,33 @@ export default function Home() {
                   <PanelLabel>Top Genre </PanelLabel>
                   <div style={{
                     fontFamily: 'var(--font-display)',
-                    fontSize: 'clamp(0.9rem, 3.5vw, 2.25rem)',
+                    fontSize: STAT_FONT_SIZE,
                     fontWeight: 700,
                     color: 'var(--text)',
                     lineHeight: 1,
                   }}>
                     
-                    <TopGenre genre={topGenre} />
+                    <TopGenre genre={genreLoading ? '···' : topGenre} />
                   </div>
                 </Panel>
               </div>
             </div>
 
           </BoxFrame>
+        </div>
+
+        </div>{/* /exportRef */}
+
+        {/* month picker — not part of the image */}
+        <div className="fade-up-2" style={{ width: '100%', maxWidth: 'min(100%, 700px)', marginTop: 'clamp(1rem, 3vw, 1.75rem)' }}>
+          <MonthShelf
+            options={monthOptions}
+            selected={selected}
+            onSelect={o => setSelected({ year: o.year, month: o.month })}
+          />
+          {!fromExport && (
+            <ExportUpload variant="shelf" onFile={handleExportFile} busy={exportBusy} error={exportError} />
+          )}
         </div>
 
         {/* footer row */}
@@ -489,12 +706,12 @@ export default function Home() {
             fontFamily: 'var(--font-display)',
             lineHeight: 1.6,
           }}>
-            un[boxd] shows your Letterboxd stats in the last 30 days.<br />
+            un[boxd] shows your Letterboxd diary for {periodLabel}.<br />
             Not affiliated with Letterboxd.
           </span>
           <div style={{ display: 'flex', gap: '0.5rem' }}>
             <button
-              onClick={() => { setState('idle'); setEntries([]); setUsername(''); }}
+              onClick={resetToLanding}
               style={{
                 background: 'var(--bg-card)',
                 color: 'var(--text)',
@@ -512,18 +729,24 @@ export default function Home() {
             >
               Back
             </button>
-            <button style={{
-              background: 'var(--accent)',
-              color: '#0f0f0f',
-              border: 'none',
-              borderRadius: 'var(--radius-md)',
-              padding: 'clamp(0.35rem, 1vw, 0.55rem) clamp(0.6rem, 2vw, 1.25rem)',
-              fontSize: 'clamp(0.7rem, 1.8vw, 0.85rem)',
-              fontWeight: 700,
-              fontFamily: 'var(--font-display)',
-              cursor: 'pointer',
-            }}>
-              Download
+            <button
+              onClick={handleDownload}
+              disabled={downloading || genreLoading}
+              style={{
+                background: 'var(--accent)',
+                color: '#0f0f0f',
+                border: 'none',
+                borderRadius: 'var(--radius-md)',
+                padding: 'clamp(0.35rem, 1vw, 0.55rem) clamp(0.6rem, 2vw, 1.25rem)',
+                fontSize: 'clamp(0.7rem, 1.8vw, 0.85rem)',
+                fontWeight: 700,
+                fontFamily: 'var(--font-display)',
+                cursor: downloading || genreLoading ? 'wait' : 'pointer',
+                opacity: downloading || genreLoading ? 0.6 : 1,
+                transition: 'opacity 0.15s',
+              }}
+            >
+              {downloading ? 'Saving···' : 'Download'}
             </button>
           </div>
         </div>

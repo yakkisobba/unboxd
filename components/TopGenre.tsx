@@ -8,9 +8,8 @@ export default function TopGenre({ genre }: Props) {
   return (
     <div style={{
       fontFamily: 'var(--font-display)',
-      fontSize: genre && genre.length > 10
-        ? 'clamp(0.75rem, 3vw, 1.5rem)'
-        : 'clamp(0.9rem, 3.5vw, 2rem)',
+      // inherits the stat-number size from the page; long names a bit smaller
+      fontSize: genre && genre.length > 10 ? '0.85em' : 'inherit',
       fontWeight: 700,
       color: genre ? 'var(--text)' : 'var(--text-dim)',
       lineHeight: 1,
